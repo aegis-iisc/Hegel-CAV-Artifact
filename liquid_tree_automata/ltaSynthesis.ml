@@ -72,6 +72,7 @@ type config = {
   sim_cap : int;  (* candidates compared per new transition *)
   timeout : float;  (* seconds *)
   iterative_if : bool;
+  goal_directed : bool;  (* measure abstraction, see abstraction.ml (not in the paper) *)
   verbose : int;
 }
 
@@ -85,6 +86,7 @@ let default_config =
     sim_cap = 10;
     timeout = 180.;
     iterative_if = true;
+    goal_directed = true;
     verbose = 0;
   }
 
@@ -134,6 +136,17 @@ type ctx = {
   rdeps : (int, SS.t) Hashtbl.t;
   cs : (int, IS.t) Hashtbl.t;  (* expression state -> the calls of its term *)
   alts : (int, transition list) Hashtbl.t;  (* equivalent alternatives of a state *)
+  (* goal-directed search (not in the paper) *)
+  gd : bool;  (* active: goal_directed and no conditionals in this round *)
+  av : (string, Abstraction.aval) Hashtbl.t;  (* symbol name -> abstract value *)
+  mutable goal_av : Abstraction.aval;
+  mutable pre : expr list;  (* the query's precondition *)
+  mutable pre_decls : (string * sort) list;
+  mutable inputs : SS.t;
+  tmemo : (string, (Rtype.btype * Abstraction.aval) option) Hashtbl.t;  (* transfers *)
+  smemo : (string, bool) Hashtbl.t;  (* one-step reachability *)
+  mutable leaves : state list;  (* base-typed inputs and constants: free arguments *)
+  mutable heads : state list;
 }
 
 exception Found of state
@@ -480,6 +493,225 @@ let is_head ctx q =
   | _ -> false
 
 (* ------------------------------------------------------------------------ *)
+(* Goal-directed search (not in the paper; abstraction.ml).  Every base-typed
+   term gets an abstract value (its measures as affine expressions over the
+   inputs).  With r = k - n calls left after a term of size n:
+
+     r = 0   the term must be a solution: its abstract value must be
+             compatible with the goal's.  Goal checks of incompatible terms
+             are skipped, and at size k incompatible terms are not built.
+     r = 1   one more call must reach the goal.  Its arguments other than the
+             term have no call of their own outside the term: they are inputs,
+             constants or subterms of the term (a base application's calls
+             contain itself), or functional arguments (not enumerated:
+             assumed available).  A term of size k - 1 is built only if such a
+             call, applied abstractly, is compatible with the goal.
+
+   Both are necessary conditions (see abstraction.ml), so the search stays
+   complete for the bound k.  Active only in rounds without conditionals: in a
+   branch the path condition strengthens Pre, and failed goal checks are the
+   demands for conditionals. *)
+
+let n_gd_goal = ref 0  (* goal checks skipped *)
+let n_gd_prune0 = ref 0  (* terms of size k not built *)
+let n_gd_prune1 = ref 0  (* terms of size k - 1 not built *)
+let n_gd_sim = ref 0  (* similarity candidates not compared *)
+
+module A = Abstraction
+
+type aarg = St of state | Av of A.aval | Ho
+
+let av_of ctx q =
+  match the_trans q with Some d -> Hashtbl.find_opt ctx.av (symbol_name d) | None -> None
+
+let is_rigid q = match the_trans q with Some d -> d.rigid | None -> false
+
+let arg_key ctx = function
+  | St q when is_rigid q -> "in:" ^ (match the_trans q with Some d -> d.bvar | None -> "?")
+  | St q -> ( match av_of ctx q with Some a -> "A:" ^ A.aval_str a | None -> "T")
+  | Av a -> "A:" ^ A.aval_str a
+  | Ho -> "ho"
+
+let resolve ctx extra w m =
+  match List.assoc_opt w extra with
+  | Some a -> A.SM.find_opt m a
+  | None -> ( match Hashtbl.find_opt ctx.av w with Some a -> A.SM.find_opt m a | None -> None)
+
+(* the abstract result of head h applied to args (memoized on the head and
+   the arguments' abstract values) *)
+let transfer ctx (h : state) (args : aarg list) : (Rtype.btype * A.aval) option =
+  let hname = match the_trans h with Some d -> symbol_name d | None -> "?" in
+  let key = hname ^ "(" ^ String.concat "," (List.map (arg_key ctx) args) ^ ")" in
+  match Hashtbl.find_opt ctx.tmemo key with
+  | Some r -> r
+  | None ->
+      let r =
+        let rec walk ty args i extra =
+          match (ty, args) with
+          | Rtype.Arrow (x, _, r), a :: rest ->
+              let name, extra =
+                match a with
+                | St q when is_rigid q ->
+                    ((match the_trans q with Some d -> d.bvar | None -> "?"), extra)
+                | St q ->
+                    let n = "@a" ^ string_of_int i in
+                    (n, (n, Option.value ~default:A.top (av_of ctx q)) :: extra)
+                | Av av ->
+                    let n = "@a" ^ string_of_int i in
+                    (n, (n, av) :: extra)
+                | Ho -> ("@ho" ^ string_of_int i, extra)
+              in
+              walk (Rtype.subst_t [ (x, Var name) ] r) rest (i + 1) extra
+          | Rtype.Base (v, bt, phi), [] ->
+              Some
+                ( bt,
+                  A.extract { A.vv = v; resolve = resolve ctx extra; inputs = ctx.inputs } phi )
+          | _ -> None
+        in
+        walk (schema ctx h).Rtype.ty args 0 []
+      in
+      Hashtbl.replace ctx.tmemo key r;
+      r
+
+let rec spine_of q acc =
+  match the_trans q with
+  | Some ({ sym = E_app; _ } as d) -> spine_of d.children.(1) (d.children.(2) :: acc)
+  | _ -> (q, acc)
+
+(* the abstract value of a new base-typed application *)
+let set_av ctx (d : transition) =
+  if ctx.cfg.goal_directed && d.sym = E_app then
+    let h, args = spine_of d.target [] in
+    match transfer ctx h (List.map (fun q -> St q) args) with
+    | Some (_, a) -> Hashtbl.replace ctx.av d.bvar a
+    | None -> ()
+
+let goal_ok ctx bt a = bt = ctx.goal_bt && A.compatible ~decls:ctx.pre_decls ~pre:ctx.pre a ctx.goal_av
+
+(* r = 1: one call, with the term among its arguments and the other base
+   arguments drawn from [free], reaches the goal *)
+let one_step ctx bt (a : A.aval) (free : state list) =
+  let keyed =
+    List.sort_uniq compare
+      (List.filter_map
+         (fun q -> match base_bt ctx q with Some b -> Some (Rtype.bt_str b, arg_key ctx (St q), q) | None -> None)
+         free)
+  in
+  (* one representative per (type, key) *)
+  let reps = Hashtbl.create 16 in
+  List.iter (fun (b, k, q) -> if not (Hashtbl.mem reps (b, k)) then Hashtbl.replace reps (b, k) q) keyed;
+  let reps = Hashtbl.fold (fun (b, k) q acc -> (b, k, q) :: acc) reps [] in
+  let key =
+    Rtype.bt_str bt ^ "|" ^ A.aval_str a ^ "|"
+    ^ String.concat "," (List.sort compare (List.map (fun (b, k, _) -> b ^ ":" ^ k) reps))
+  in
+  match Hashtbl.find_opt ctx.smemo key with
+  | Some r -> r
+  | None ->
+      let cands pb =
+        List.filter_map (fun (b, _, q) -> if b = Rtype.bt_str pb then Some q else None) reps
+      in
+      let try_head h =
+        let rec go ty args used =
+          match ty with
+          | Rtype.Arrow (_, Rtype.Base (_, pb, _), r) ->
+              (pb = bt && go r (Av a :: args) true)
+              || List.exists (fun q -> go r (St q :: args) used) (cands pb)
+          | Rtype.Arrow (_, _, r) -> go r (Ho :: args) used
+          | Rtype.Base _ -> (
+              used
+              &&
+              match transfer ctx h (List.rev args) with
+              | Some (rb, ra) -> goal_ok ctx rb ra
+              | None -> true)
+        in
+        go (schema ctx h).Rtype.ty [] false
+      in
+      let r = List.exists try_head ctx.heads in
+      Hashtbl.replace ctx.smemo key r;
+      r
+
+(* should the application h args (of size n, with calls [calls]) be built? *)
+let gd_keep ctx n (h : state) (args : state list) (calls : IS.t) =
+  let r = ctx.cfg.k - n in
+  if (not ctx.gd) || r > 1 then true
+  else
+    match transfer ctx h (List.map (fun q -> St q) args) with
+    | None -> true
+    | Some (bt, a) ->
+        if goal_ok ctx bt a then true
+        else if r = 0 then (
+          incr n_gd_prune0;
+          false)
+        else
+          let free =
+            ctx.leaves
+            @ List.filter_map
+                (fun sid ->
+                  match Hashtbl.find_opt ctx.a.states sid with
+                  | Some q when q.alive -> Some q
+                  | _ -> None)
+                (IS.elements calls)
+          in
+          if one_step ctx bt a free then true
+          else (
+            incr n_gd_prune1;
+            false)
+
+(* abstract values of the inputs and constants, the goal, and Pre *)
+let gd_setup ctx =
+  if ctx.cfg.goal_directed then (
+    A.reset ();
+    let measures b =
+      let so = Rtype.sort_of b in
+      List.filter_map
+        (fun (q, args, r) -> if args = [ so ] && r = SInt then Some q else None)
+        ctx.spec.SpecFront.quals
+    in
+    ctx.inputs <- SS.of_list (List.map fst ctx.params);
+    List.iter
+      (fun (x, t) ->
+        match t with
+        | Rtype.Base (v, b, phi) ->
+            ctx.pre <- ctx.pre @ [ rename v x phi ];
+            ctx.pre_decls <- (x, Rtype.sort_of b) :: ctx.pre_decls;
+            let av =
+              if b = Rtype.BInt then (
+                Hashtbl.replace A.atom_expr x (Var x);
+                A.SM.singleton A.value_m (A.latom x))
+              else
+                List.fold_left
+                  (fun acc m ->
+                    let atom = m ^ "(" ^ x ^ ")" in
+                    Hashtbl.replace A.atom_expr atom (App (m, [ Var x ]));
+                    A.SM.add m (A.latom atom) acc)
+                  A.top (measures b)
+            in
+            Hashtbl.replace ctx.av x av
+        | Rtype.Arrow _ -> ())
+      ctx.params;
+    List.iter
+      (fun q ->
+        match the_trans q with
+        | Some ({ sym = E_const c | E_var c; rigid = false; _ } as d) -> (
+            match (schema ctx q).Rtype.ty with
+            | Rtype.Base (v, _, phi) ->
+                Hashtbl.replace ctx.av c
+                  (A.extract { A.vv = v; resolve = resolve ctx []; inputs = ctx.inputs } phi);
+                ignore d;
+                ctx.leaves <- q :: ctx.leaves
+            | _ -> ())
+        | Some { rigid = true; _ } when base_bt ctx q <> None -> ctx.leaves <- q :: ctx.leaves
+        | _ -> ())
+      ctx.root.own;
+    match ctx.goal_ty with
+    | Rtype.Base (v, _, phi) ->
+        ctx.goal_av <- A.extract { A.vv = v; resolve = resolve ctx []; inputs = ctx.inputs } phi;
+        log ctx 1 "[goal-directed] goal measures: %s%s" (A.aval_str ctx.goal_av)
+          (if ctx.gd then "" else " (inactive in this round)")
+    | _ -> ())
+
+(* ------------------------------------------------------------------------ *)
 (* Lines (2), (10): NEmpty.  For the outermost scope the candidates are
    connected to q_goal by Q-goal transitions; for a branch scope the check is
    the corresponding conjunct of the e-if constraint. *)
@@ -554,7 +786,14 @@ and check_candidate_ ctx s q : bool =
         | Some ob when s.nest < ctx.max_if_now -> s.blocked <- (ob, depth_of q) :: s.blocked
         | _ -> ()
       in
-      if s == ctx.root then (
+      if s == ctx.root && ctx.gd
+         && (match av_of ctx q with
+            | Some a -> not (A.compatible ~decls:ctx.pre_decls ~pre:ctx.pre a ctx.goal_av)
+            | None -> false)
+      then (
+        incr n_gd_goal;
+        false)
+      else if s == ctx.root then (
         match Construction.q_goal ctx.a ctx.q_goal_ty ctx.goal_ty ctx.q_final q with
         | Some g ->
             let ok, ob = Satisfy.eval ~gamma:(gamma ctx s) g g.psi in
@@ -653,6 +892,37 @@ let take n q =
 
 let n_alts = ref 0
 
+(* MEASUREMENT (temporary): HEGEL_SIMLOG=<dir> logs every similarity pair
+   (batch, index, new term, candidate, answer) to <dir>/pairs.tsv and the
+   text of each batch to <dir>/b<n>.smt2 *)
+let sim_log_dir = lazy (Sys.getenv_opt "HEGEL_SIMLOG")
+let sim_log_oc = lazy (Option.map (fun d -> open_out (Filename.concat d "pairs.tsv")) (Lazy.force sim_log_dir))
+let sim_batch_no = ref 0
+
+let sim_log ctx (di : transition) (djs : transition list) =
+  match (Lazy.force sim_log_dir, Lazy.force sim_log_oc) with
+  | Some d, Some oc ->
+      let rec ts q =
+        match the_trans q with
+        | Some { sym = E_var x | E_const x; _ } -> x
+        | Some ({ sym = E_app; _ } as t) -> "(" ^ ts t.children.(1) ^ " " ^ ts t.children.(2) ^ ")"
+        | _ -> "?"
+      in
+      let text, answers = !Smt.last_batch in
+      incr sim_batch_no;
+      let f = open_out (Filename.concat d (Printf.sprintf "b%05d.smt2" !sim_batch_no)) in
+      output_string f text;
+      close_out f;
+      List.iteri
+        (fun i dj ->
+          Printf.fprintf oc "%d\t%d\t%s\t%s\t%s\t%s\t%s\n" !sim_batch_no i (ts di.target) (ts dj.target)
+            di.bvar dj.bvar
+            (match List.nth_opt answers i with Some a -> a | None -> "?"))
+        djs;
+      flush oc;
+      ignore ctx
+  | _ -> ()
+
 let similar_existing ctx s (di : transition) : transition option =
   match bucket_key ctx di.target di with
   | None -> None
@@ -680,6 +950,30 @@ let similar_existing ctx s (di : transition) : transition option =
         |> List.sort (fun x y -> compare (x.depth, x.tid) (y.depth, y.tid))
       in
       let rec firstn n = function [] -> [] | x :: r -> if n = 0 then [] else x :: firstn (n - 1) r in
+      (* goal-directed search: SubType(dj, di) needs dj's measures to agree
+         with di's; a candidate whose measures differ (for some input) is not
+         compared (skipping a comparison only keeps both terms) *)
+      let cands =
+        if not ctx.cfg.goal_directed then cands
+        else
+          match av_of ctx di.target with
+          | None -> cands
+          | Some ai ->
+              List.filter
+                (fun dj ->
+                  match av_of ctx dj.target with
+                  | None -> true
+                  | Some aj ->
+                      A.SM.for_all
+                        (fun m vi ->
+                          match A.SM.find_opt m aj with
+                          | Some vj ->
+                              A.decide ~decls:ctx.pre_decls ~pre:ctx.pre vj vi <> A.Refuted
+                          | None -> true)
+                        ai
+                      || (incr n_gd_sim; false))
+                cands
+      in
       let cands = firstn ctx.cfg.sim_cap cands in
       check_deadline ctx;
       (* s-trans for base types, SubType(delta_j |> type, delta_i |> type) =
@@ -714,6 +1008,7 @@ let similar_existing ctx s (di : transition) : transition option =
               None
           in
           Smt.query_timeout := None;
+          sim_log ctx di (List.map fst items);
           match r with Some i -> Some (fst (List.nth items i)) | None -> None)
       | Rtype.Arrow _ -> None
 
@@ -763,18 +1058,20 @@ let dump_summary ctx s (di : transition) =
             let decls = ("v", Rtype.sort_of bt) :: decls in
             let free = List.fold_left (fun a f -> SS.union a (fv f)) (fv phi) facts in
             let decls = List.sort_uniq compare (List.filter (fun (x, _) -> SS.mem x free) decls) in
-            Printf.fprintf oc "%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n" di.target.sid di.depth s.id
+            Printf.fprintf oc "%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" di.target.sid di.depth s.id
               (Rtype.bt_str bt)
               (Option.value ~default:"" (bucket_key ctx di.target di))
               (String.concat ";" (List.map (fun (x, so) -> smt_var x ^ ":" ^ smt_sort so) decls))
               (String.concat " ;; " (List.map (to_smt SS.empty) facts))
               (to_smt SS.empty phi) (term_str di.target)
+              (match Hashtbl.find_opt ctx.av di.bvar with Some a -> Abstraction.aval_str a | None -> "-")
           with _ -> ())
       | _ -> ())
 
 let after_new ctx s (di : transition) =
   let q = di.target in
   s.fresh <- di :: s.fresh;
+  set_av ctx di;
   dump_summary ctx s di;
   if s.solution = None && base_bt ctx q = Some ctx.goal_bt && check_candidate ctx s q then (
     log ctx 1 "  [scope %d] goal satisfied by state %d" s.id q.sid;
@@ -828,6 +1125,7 @@ let rec expand_scope ctx s n = Prof.time "expand_scope" (fun () -> expand_scope_
 
 and expand_scope_ ctx s n =
   let vis = visible s in
+  ctx.heads <- List.filter (is_head ctx) vis;
   let idx = Hashtbl.create 64 in
   List.iter
     (fun q ->
@@ -841,7 +1139,7 @@ and expand_scope_ ctx s n =
   Hashtbl.filter_map_inplace
     (fun _ l -> Some (List.sort (fun (q1, d1) (q2, d2) -> compare (d1, q1.sid) (d2, q2.sid)) l))
     idx;
-  let rec extend qcur ty acc =
+  let rec extend h args qcur ty acc =
     check_deadline ctx;
     match ty with
     | Rtype.Base _ -> ()
@@ -854,11 +1152,13 @@ and expand_scope_ ctx s n =
           (fun (qa, _) ->
             let acc' = IS.union acc (as_arg ctx qa) in
             let c = IS.cardinal acc' in
-            if c <= n - 1 && ((not last) || c = n - 1) && qcur.alive && qa.alive then
+            if c <= n - 1 && ((not last) || c = n - 1) && qcur.alive && qa.alive
+               && ((not last) || gd_keep ctx n h (List.rev (qa :: args)) acc')
+            then
               match app ctx s qcur qa with
               | None -> ()
               | Some (q, fresh) ->
-                  if not last then (if q.alive then extend q (ty_of ctx q) acc')
+                  if not last then (if q.alive then extend h (qa :: args) q (ty_of ctx q) acc')
                   else if fresh && q.alive then
                     match the_trans q with Some t -> after_new ctx s t | None -> ())
           cands
@@ -866,8 +1166,8 @@ and expand_scope_ ctx s n =
   List.iter
     (fun h ->
       let sch = schema ctx h in
-      if relevant ctx (Rtype.result_btype sch.Rtype.ty) n then extend h sch.Rtype.ty IS.empty)
-    (List.filter (is_head ctx) vis)
+      if relevant ctx (Rtype.result_btype sch.Rtype.ty) n then extend h [] h sch.Rtype.ty IS.empty)
+    ctx.heads
 
 (* ------------------------------------------------------------------------ *)
 (* e-if: conditions demanded by blocked obligations (see the header). *)
@@ -1003,9 +1303,9 @@ let rec enumerate ctx : state option =
     let ty, ex, tr = count_live ctx.a in
     log ctx 1
       "[size %d] new terms %d, merged %d, pruned %d, irrelevant %d | live states %d (expr %d) transitions %d \
-       | scopes %d | SMT %d (%.1fs)"
+       | scopes %d | SMT %d (%.1fs) | goal-directed: skipped goal checks %d, not built %d (size k) %d (size k-1)"
       d nfresh (!Reduction.n_merged - before) !Reduction.n_pruned !n_irrelevant (ty + ex) ex tr
-      (List.length ctx.scopes) !Smt.n_queries !Smt.time_spent;
+      (List.length ctx.scopes) !Smt.n_queries !Smt.time_spent !n_gd_goal !n_gd_prune0 !n_gd_prune1;
     (* (12) *)
     enumerate ctx)
   else None
@@ -1189,6 +1489,16 @@ let lta_synthesize cfg spec (params, goal_ty) max_if_now deadline =
       rdeps = Hashtbl.create 1024;
       cs = Hashtbl.create 4096;
       alts = Hashtbl.create 64;
+      gd = cfg.goal_directed && max_if_now = 0;
+      av = Hashtbl.create 4096;
+      goal_av = Abstraction.top;
+      pre = [];
+      pre_decls = [];
+      inputs = SS.empty;
+      tmemo = Hashtbl.create 1024;
+      smemo = Hashtbl.create 1024;
+      leaves = [];
+      heads = [];
     }
   and root =
     {
@@ -1214,6 +1524,7 @@ let lta_synthesize cfg spec (params, goal_ty) max_if_now deadline =
   ctx.scopes <- [ root ];
   (* (1) A0 <- WF(F, A_bot) *)
   wf ctx;
+  gd_setup ctx;
   let tys =
     List.map (fun (c : SpecFront.component) -> c.SpecFront.schema.Rtype.ty) spec.SpecFront.components
     @ List.map snd params

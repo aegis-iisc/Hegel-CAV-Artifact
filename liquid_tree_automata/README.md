@@ -25,6 +25,7 @@ Tested with OCaml 5.4.0 and 4.13.1, and z3 4.8.12. If `_build/` was produced by 
 | `-noprune` | Hegel(-P): no Prune (constraints are checked only on candidate solutions) |
 | `-nosim` | Hegel(-S): no Similarity or Minimize |
 | `-noreduce` | Hegel(-All) |
+| `-nogoal` | turn off goal-directed search (not in the paper, see below) |
 | `-timeout s` | default 180 (the paper's 3 minutes) |
 | `-smt-timeout ms` | per query, default 3000 |
 | `-sim-cap n` | similarity candidates per new term, default 10 |
@@ -124,10 +125,46 @@ With `-v`, it also prints the number of constraints that violate Definition 7 an
 
 11. **Library alpha-renaming.** Every library type is freshened (`name#n`). The goal keeps its parameter names.
 
+## Goal-directed search (not in the paper)
+
+`abstraction.ml` adds a measure abstraction. It is on by default; `-nogoal` turns it off.
+
+**What the abstraction is**
+- Each base-typed term gets an abstract value: for each measure of its type, an affine expression over the inputs, when its refinement fixes one.
+  - Measures are the value of an int term, and every unary int qualifier of a list or other type (`llen` for `[int]`).
+  - Example: `snoc (snoc z t1) t3` has `llen = llen(z) + 2`.
+- Values are read off the equalities in the head's result type, with the formals replaced by the arguments' abstract values.
+- Transfers are memoized on the head and the arguments' abstract values, so this costs no SMT query per term.
+- The goal's measures are read off the goal type the same way.
+
+**How it is used** (r = k − n is the number of calls left after a term of size n)
+- **r = 0:** a term whose measures cannot match the goal's for some input that satisfies the precondition is never goal-checked. At size k it is not built at all.
+- **r = 1:** at size k − 1, a term is built only if one more call can reach the goal's measures. The call's other arguments are inputs, constants, the term's own subterms, or functional arguments.
+- **Similarity:** candidates whose measures differ are not compared.
+
+**Soundness**
+- Each decision "these measures differ for some input" is one SMT query on the precondition, memoized per difference.
+- Both tests are necessary conditions, so the search stays complete for k. This assumes every component's postcondition is satisfiable for every argument that satisfies its precondition.
+- Skipping a similarity comparison only keeps both terms.
+- Pruning is active only in rounds without conditionals. In a branch, the path condition strengthens the precondition, and failed goal checks are the demands that create conditionals. The similarity filter applies in every round.
+
+**Output:** one extra line counting the skipped goal checks, terms not built at size k and k − 1, skipped similarity candidates, and the SMT queries spent on the abstraction.
+
+**Measured on nth1** (k = 5, five-minute limit)
+
+| | before | with `abstraction.ml` |
+|---|---|---|
+| nth1 | 64 s, 95.7k SMT queries | 12 s, 22k |
+| nth2 | timeout | 160 s |
+
+On nth1, 18.6k abstract measures matched concrete evaluation on random inputs, with no violation.
+
 ## Profiling
 
 - `HEGEL_SMT_PROFILE=<file>` writes one line per SMT query: time, answer, size, and which step asked (prune / sim / goal / demand).
 - `HEGEL_PROF=1` prints cumulative times of the main steps at exit.
+- `HEGEL_SUMMARIES=<file>` writes, for each new base-typed term: its summary (argument environment and type), its expression, and its abstract value. `HEGEL_GOALQ=<file>` writes the text of every goal-check query. `HEGEL_SIMLOG=<dir>` logs every similarity pair (new term, candidate, z3 answer) to `<dir>/pairs.tsv` and the text of each batch to `<dir>/b<n>.smt2`. These are measurement aids.
+- For batched similarity queries, `HEGEL_SMT_PROFILE` also records the answer of each query in the batch (`sat=`, `unsat=`, `unknown=`).
 
 ## Toy examples (`examples/`)
 
