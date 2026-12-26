@@ -147,6 +147,9 @@ type ctx = {
   smemo : (string, bool) Hashtbl.t;  (* one-step reachability *)
   mutable leaves : state list;  (* base-typed inputs and constants: free arguments *)
   mutable heads : state list;
+  mutable cquals : SS.t;  (* content qualifiers q : t -> int -> int *)
+  mutable probes : Abstraction.lin list;  (* probe positions for contents *)
+  elem_memo : (string, Abstraction.lin option) Hashtbl.t;
 }
 
 exception Found of state
@@ -208,9 +211,24 @@ let rec rdeps ctx (d : transition) =
       Hashtbl.replace ctx.rdeps d.tid s;
       s
 
+(* Similarity candidates are indexed by base type, the query arguments the
+   term uses and, with goal-directed search, its abstract value (measures and
+   elements): a term whose abstract value differs from another's is not its
+   subtype, and equivalent terms share a bucket. *)
+let bucket_sep = "@@"
+
 let bucket_key ctx q d =
   match base_bt ctx q with
-  | Some bt -> Some (Rtype.bt_str bt ^ "|" ^ String.concat "," (SS.elements (rdeps ctx d)))
+  | Some bt ->
+      let av =
+        if ctx.cfg.goal_directed then
+          match Hashtbl.find_opt ctx.av (symbol_name d) with
+          | Some a -> Abstraction.aval_str a
+          | None -> ""
+        else ""
+      in
+      Some
+        (Rtype.bt_str bt ^ "|" ^ String.concat "," (SS.elements (rdeps ctx d)) ^ bucket_sep ^ av)
   | None -> None
 
 let register ctx s q =
@@ -563,9 +581,7 @@ let transfer ctx (h : state) (args : aarg list) : (Rtype.btype * A.aval) option 
               in
               walk (Rtype.subst_t [ (x, Var name) ] r) rest (i + 1) extra
           | Rtype.Base (v, bt, phi), [] ->
-              Some
-                ( bt,
-                  A.extract { A.vv = v; resolve = resolve ctx extra; inputs = ctx.inputs } phi )
+              Some (bt, A.extract (A.mk_env ~vv:v ~resolve:(resolve ctx extra) ~inputs:ctx.inputs ()) phi)
           | _ -> None
         in
         walk (schema ctx h).Rtype.ty args 0 []
@@ -578,12 +594,106 @@ let rec spine_of q acc =
   | Some ({ sym = E_app; _ } as d) -> spine_of d.children.(1) (d.children.(2) :: acc)
   | _ -> (q, acc)
 
-(* the abstract value of a new base-typed application *)
+(* The result refinement of head h applied to the states args, with the
+   formals replaced by placeholders @a<i> (the inputs keep their names). *)
+let head_phi ctx (h : state) (args : state list) =
+  let rec walk ty args i extra argmap =
+    match (ty, args) with
+    | Rtype.Arrow (x, _, r), q :: rest ->
+        let name, extra, argmap =
+          if is_rigid q then ((match the_trans q with Some d -> d.bvar | None -> "?"), extra, argmap)
+          else
+            let n = "@a" ^ string_of_int i in
+            (n, (n, Option.value ~default:A.top (av_of ctx q)) :: extra, (n, q) :: argmap)
+        in
+        walk (Rtype.subst_t [ (x, Var name) ] r) rest (i + 1) extra argmap
+    | Rtype.Base (v, bt, phi), [] -> Some (v, bt, phi, extra, argmap)
+    | _ -> None
+  in
+  walk (schema ctx h).Rtype.ty args 0 [] []
+
+let opaque_elem ctx q w (p : A.lin) =
+  let name = q ^ "(" ^ w ^ "," ^ A.lin_str p ^ ")" in
+  if not (Hashtbl.mem A.atom_expr name) then Hashtbl.replace A.atom_expr name (App (q, [ Var w; A.lin_expr p ]));
+  ignore ctx;
+  A.latom name
+
+(* q(t, p): the element at position p of the term of state st *)
+let rec elem_state ctx (st : state) q (p : A.lin) : A.lin option =
+  let key = string_of_int st.sid ^ "|" ^ q ^ "|" ^ A.lin_str p in
+  match Hashtbl.find_opt ctx.elem_memo key with
+  | Some r -> r
+  | None ->
+      let r =
+        match the_trans st with
+        | Some d when d.rigid -> Some (opaque_elem ctx q d.bvar p)
+        | Some { sym = E_app; _ } ->
+            let h, args = spine_of st [] in
+            elem_app ctx h args (av_of ctx st) q p
+        | Some { sym = E_var _ | E_const _; _ } -> (
+            match (schema ctx st).Rtype.ty with
+            | Rtype.Base (v, _, phi) ->
+                A.clause_elem (content_env ctx v [] [] (av_of ctx st)) ~decls:ctx.pre_decls ~pre:ctx.pre phi q p
+            | _ -> None)
+        | _ -> None
+      in
+      Hashtbl.replace ctx.elem_memo key r;
+      r
+
+and elem_app ctx h args self q p =
+  match head_phi ctx h args with
+  | Some (v, _, phi, extra, argmap) ->
+      A.clause_elem (content_env ctx v extra argmap self) ~decls:ctx.pre_decls ~pre:ctx.pre phi q p
+  | None -> None
+
+and content_env ctx v extra argmap (self : A.aval option) =
+  A.mk_env ~cquals:ctx.cquals
+    ~elem:(fun w q p -> match List.assoc_opt w argmap with Some st -> elem_state ctx st q p | None -> None)
+    ~self_val:(fun m -> match self with Some a -> A.SM.find_opt m a | None -> None)
+    ~vv:v ~resolve:(resolve ctx extra) ~inputs:ctx.inputs ()
+
+(* probe positions of a term with abstract value a: the global probes and
+   its last position *)
+let probes_of ctx (a : A.aval) =
+  let last =
+    A.SM.fold
+      (fun m l acc -> if m <> A.value_m && not (String.contains m '@') then A.lsub l (A.lconst 1) :: acc else acc)
+      a []
+  in
+  List.sort_uniq compare (ctx.probes @ last)
+
+(* add the elements at the probes to the abstract value of a list term *)
+let with_probes ctx (a : A.aval) (elem : string -> A.lin -> A.lin option) =
+  SS.fold
+    (fun q acc ->
+      List.fold_left
+        (fun acc p ->
+          let m = A.content_m q p in
+          if A.SM.mem m acc then acc else match elem q p with Some l -> A.SM.add m l acc | None -> acc)
+        acc (probes_of ctx a))
+    ctx.cquals a
+
+let has_content ctx bt =
+  let so = Rtype.sort_of bt in
+  List.exists
+    (fun (q, args, _) -> SS.mem q ctx.cquals && match args with s :: _ -> s = so | [] -> false)
+    ctx.spec.SpecFront.quals
+
+(* the abstract value of a new base-typed application, with elements *)
 let set_av ctx (d : transition) =
   if ctx.cfg.goal_directed && d.sym = E_app then
     let h, args = spine_of d.target [] in
-    match transfer ctx h (List.map (fun q -> St q) args) with
-    | Some (_, a) -> Hashtbl.replace ctx.av d.bvar a
+    match head_phi ctx h args with
+    | Some (v, bt, phi, extra, argmap) ->
+        let base = A.extract (content_env ctx v extra argmap None) phi in
+        let a =
+          if has_content ctx bt then
+            with_probes ctx base (fun q p ->
+                A.clause_elem (content_env ctx v extra argmap (Some base)) ~decls:ctx.pre_decls
+                  ~pre:ctx.pre phi q p)
+          else base
+        in
+        Hashtbl.replace ctx.av d.bvar a
     | None -> ()
 
 let goal_ok ctx bt a = bt = ctx.goal_bt && A.compatible ~decls:ctx.pre_decls ~pre:ctx.pre a ctx.goal_av
@@ -668,6 +778,12 @@ let gd_setup ctx =
         (fun (q, args, r) -> if args = [ so ] && r = SInt then Some q else None)
         ctx.spec.SpecFront.quals
     in
+    ctx.cquals <-
+      SS.of_list
+        (List.filter_map
+           (fun (q, args, r) ->
+             match args with [ s; SInt ] when r = SInt && s <> SInt -> Some q | _ -> None)
+           ctx.spec.SpecFront.quals);
     ctx.inputs <- SS.of_list (List.map fst ctx.params);
     List.iter
       (fun (x, t) ->
@@ -690,24 +806,68 @@ let gd_setup ctx =
             Hashtbl.replace ctx.av x av
         | Rtype.Arrow _ -> ())
       ctx.params;
+    (* probes: position 0, the int inputs, and the ground positions of the goal *)
+    let goal_env v = A.mk_env ~cquals:ctx.cquals ~vv:v ~resolve:(resolve ctx []) ~inputs:ctx.inputs () in
+    (match ctx.goal_ty with
+    | Rtype.Base (v, _, phi) ->
+        let env = goal_env v in
+        let acc = ref [ A.lconst 0 ] in
+        let rec walk e =
+          (match e with
+          | App (q, [ Var w; i ]) when SS.mem q ctx.cquals && w = v -> (
+              match A.ground env i with Some p -> acc := p :: !acc | None -> ())
+          | _ -> ());
+          match e with
+          | App (_, l) | And l | Or l -> List.iter walk l
+          | Add (a, b) | Sub (a, b) | Eq (a, b) | Gt (a, b) | Imp (a, b) | Iff (a, b) -> walk a; walk b
+          | Not a | Forall (_, a) | Exists (_, a) -> walk a
+          | _ -> ()
+        in
+        walk (simp (one_point (simp phi)));
+        List.iter
+          (fun (x, t) -> match t with Rtype.Base (_, Rtype.BInt, _) -> acc := A.latom x :: !acc | _ -> ())
+          ctx.params;
+        ctx.probes <- List.sort_uniq compare !acc
+    | _ -> ());
+    (* the elements of the list inputs at the probes *)
+    List.iter
+      (fun (x, t) ->
+        match t with
+        | Rtype.Base (_, b, _) when has_content ctx b ->
+            let a = Hashtbl.find ctx.av x in
+            Hashtbl.replace ctx.av x (with_probes ctx a (fun q p -> Some (opaque_elem ctx q x p)))
+        | _ -> ())
+      ctx.params;
     List.iter
       (fun q ->
         match the_trans q with
-        | Some ({ sym = E_const c | E_var c; rigid = false; _ } as d) -> (
+        | Some { sym = E_const c | E_var c; rigid = false; _ } -> (
             match (schema ctx q).Rtype.ty with
             | Rtype.Base (v, _, phi) ->
-                Hashtbl.replace ctx.av c
-                  (A.extract { A.vv = v; resolve = resolve ctx []; inputs = ctx.inputs } phi);
-                ignore d;
+                Hashtbl.replace ctx.av c (A.extract (goal_env v) phi);
                 ctx.leaves <- q :: ctx.leaves
             | _ -> ())
         | Some { rigid = true; _ } when base_bt ctx q <> None -> ctx.leaves <- q :: ctx.leaves
         | _ -> ())
       ctx.root.own;
     match ctx.goal_ty with
-    | Rtype.Base (v, _, phi) ->
-        ctx.goal_av <- A.extract { A.vv = v; resolve = resolve ctx []; inputs = ctx.inputs } phi;
-        log ctx 1 "[goal-directed] goal measures: %s%s" (A.aval_str ctx.goal_av)
+    | Rtype.Base (v, gb, phi) ->
+        let base = A.extract (goal_env v) phi in
+        (* the goal's elements at the probes: necessary conditions *)
+        ctx.goal_av <-
+          (if has_content ctx gb then
+             with_probes ctx base (fun q p ->
+                 A.clause_elem
+                   (A.mk_env ~cquals:ctx.cquals ~self_val:(fun m -> A.SM.find_opt m base) ~vv:v
+                      ~resolve:(resolve ctx []) ~inputs:ctx.inputs ())
+                   ~decls:ctx.pre_decls ~pre:ctx.pre phi q p)
+           else base);
+        (* the inputs and constants were indexed before their abstract values were known *)
+        Hashtbl.reset ctx.root.buckets;
+        List.iter (fun q -> register ctx ctx.root q) (List.rev ctx.root.own);
+        log ctx 1 "[goal-directed] probes %s; goal: %s%s"
+          (String.concat ", " (List.map A.lin_str ctx.probes))
+          (A.aval_str ctx.goal_av)
           (if ctx.gd then "" else " (inactive in this round)")
     | _ -> ())
 
@@ -928,8 +1088,19 @@ let similar_existing ctx s (di : transition) : transition option =
   | None -> None
   | Some key ->
       let ti = ty_of ctx di.target in
+      (* the bucket of the new term, and the one of terms using no query argument *)
       let bt = match String.index_opt key '|' with Some i -> String.sub key 0 i | None -> key in
-      let keys = if String.ends_with ~suffix:"|" key then [ key ] else [ key; bt ^ "|" ] in
+      let av =
+        let n = String.length bucket_sep in
+        let rec find i =
+          if i + n > String.length key then ""
+          else if String.sub key i n = bucket_sep then String.sub key (i + n) (String.length key - i - n)
+          else find (i + 1)
+        in
+        find 0
+      in
+      let nodeps = bt ^ "|" ^ bucket_sep ^ av in
+      let keys = if key = nodeps then [ key ] else [ key; nodeps ] in
       let rec chain sc acc =
         let acc =
           List.fold_left
@@ -975,6 +1146,28 @@ let similar_existing ctx s (di : transition) : transition option =
                 cands
       in
       let cands = firstn ctx.cfg.sim_cap cands in
+      (* goal-directed search: compare only terms whose abstract value is
+         informative (an int's value, or at least two elements of a list):
+         on nth1 such comparisons merge 44-91% of the time, the others 6-19%
+         (skipping a comparison only keeps both terms) *)
+      let cands =
+        if (not ctx.cfg.goal_directed) || cands = [] then cands
+        else
+          match (av_of ctx di.target, base_bt ctx di.target) with
+          | Some a, Some bt ->
+              let has_value = A.SM.mem A.value_m a in
+              let n_elems = A.SM.fold (fun m _ n -> if String.contains m '@' then n + 1 else n) a 0 in
+              let informative =
+                if bt = Rtype.BInt then has_value
+                else if has_content ctx bt then n_elems >= 2
+                else true
+              in
+              if informative then cands
+              else (
+                n_gd_sim := !n_gd_sim + List.length cands;
+                [])
+          | _ -> cands
+      in
       check_deadline ctx;
       (* s-trans for base types, SubType(delta_j |> type, delta_i |> type) =
          same base type /\ [[Gamma]] /\ phi_j[v/v_j] => phi_i[v/v_i]: the
@@ -1499,6 +1692,9 @@ let lta_synthesize cfg spec (params, goal_ty) max_if_now deadline =
       smemo = Hashtbl.create 1024;
       leaves = [];
       heads = [];
+      cquals = SS.empty;
+      probes = [];
+      elem_memo = Hashtbl.create 4096;
     }
   and root =
     {

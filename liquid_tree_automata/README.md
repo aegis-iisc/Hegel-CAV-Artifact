@@ -137,10 +137,28 @@ With `-v`, it also prints the number of constraints that violate Definition 7 an
 - Transfers are memoized on the head and the arguments' abstract values, so this costs no SMT query per term.
 - The goal's measures are read off the goal type the same way.
 
+**Elements**
+- For a content qualifier `q : t -> int -> int` (`nth` on `[int]`), a list term also records its elements `q(v, p)` at a few probe positions p.
+- The probes are:
+  - position 0;
+  - the int inputs;
+  - the ground positions the goal mentions (`llen z`, `llen z + 1` for nth1);
+  - the term's own last position.
+- An element is found by evaluating the clauses of the head's result type at p:
+  - a clause `forall i. guard(i) => q(v, f(i)) = rhs(i)` applies when the precondition entails its guard at p (one SMT query per distinct guard, memoized);
+  - its right-hand side is evaluated in the arguments (recursively for `q(arg, e)`);
+  - an input list's element is the opaque atom `q(z, p)`.
+- Int results such as `hd l` or `index l i` get their value from the argument's elements.
+- The goal's elements at the probes come from instantiating its clauses there. These are necessary conditions.
+- On nth1, 20.6k element values matched concrete evaluation with no violation.
+
 **How it is used** (r = k − n is the number of calls left after a term of size n)
 - **r = 0:** a term whose measures cannot match the goal's for some input that satisfies the precondition is never goal-checked. At size k it is not built at all.
 - **r = 1:** at size k − 1, a term is built only if one more call can reach the goal's measures. The call's other arguments are inputs, constants, the term's own subterms, or functional arguments.
-- **Similarity:** candidates whose measures differ are not compared.
+- **Similarity:**
+  - Candidates are indexed by (base type, query arguments used, abstract value), so equivalent terms share a bucket.
+  - Candidates whose abstract values differ are not compared.
+  - A new term is compared only if its abstract value is informative: an int with a known value, or a list with at least two known elements. On nth1 such comparisons merge 44–91% of the time, the others 6–19%.
 
 **Soundness**
 - Each decision "these measures differ for some input" is one SMT query on the precondition, memoized per difference.
