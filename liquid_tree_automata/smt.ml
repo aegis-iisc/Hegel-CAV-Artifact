@@ -244,13 +244,16 @@ let satisfiable ~decls fs = check ~decls fs
    (hyps_j, goal_j) such that  /\ common /\ hyps_j => goal_j  is valid.  The
    common hypotheses are sent once; the items are checked incrementally
    (push/pop), all in one round trip.  Undecided counts as not valid. *)
+(* MEASUREMENT: the text (with preamble) and the per-item answers of the last batch *)
+let last_batch : (string * string list) ref = ref ("", [])
+
 let rec first_valid ~decls common items = Prof.time "smt_batch" (fun () -> first_valid_ ~decls common items)
 
 and first_valid_ ~(decls : (string * sort) list) (common : expr list)
     (items : (expr list * expr) list) : int option =
   if items = [] then None
   else
-    let prep f = simp f in
+    let prep f = simp (one_point (simp f)) in  (* as in [check]: one-point gives the solver triggers *)
     let common = dedup (List.filter (fun f -> f <> tt) (List.map prep common)) in
     let items = List.map (fun (h, g) -> (List.map prep h, prep g)) items in
     let all_fs = common @ List.concat_map (fun (h, g) -> g :: h) items in
@@ -303,13 +306,19 @@ and first_valid_ ~(decls : (string * sort) list) (common : expr list)
     in
     let dt = Unix.gettimeofday () -. t0 in
     time_spent := !time_spent +. dt;
-    (match !profile with
-    | Some oc -> Printf.fprintf oc "%.4f batch%d %d %s\n" dt n (String.length text) !tag
-    | None -> ());
     let rec find i = function
       | [] -> None
       | a :: rest -> if a = "unsat" then Some i else find (i + 1) rest
     in
     let answers = List.filter (fun l -> l = "sat" || l = "unsat" || l = "unknown" || l = "timeout") answers in
+    last_batch := (String.concat "\n" (List.rev !preamble) ^ "\n" ^ text, answers);
+    (match !profile with
+    | Some oc ->
+        let cnt x = List.length (List.filter (( = ) x) answers) in
+        (* per-query answers of the batch: sat (not a subtype), unsat (subtype),
+           unknown / timeout *)
+        Printf.fprintf oc "%.4f batch%d %d %s sat=%d unsat=%d unknown=%d\n" dt n (String.length text)
+          !tag (cnt "sat") (cnt "unsat") (cnt "unknown" + cnt "timeout")
+    | None -> ());
     List.iter (fun a -> if a <> "sat" && a <> "unsat" then incr n_unknown) answers;
     find 0 answers

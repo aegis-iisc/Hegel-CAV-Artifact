@@ -29,7 +29,7 @@ let () =
   let k = ref LtaSynthesis.default_config.LtaSynthesis.k in
   let max_if = ref LtaSynthesis.default_config.LtaSynthesis.max_if in
   let splits = ref LtaSynthesis.default_config.LtaSynthesis.splits in
-  let prune = ref true and sim = ref true and iter_if = ref true in
+  let prune = ref true and sim = ref true and iter_if = ref true and gd = ref true in
   let sim_cap = ref LtaSynthesis.default_config.LtaSynthesis.sim_cap in
   let timeout = ref LtaSynthesis.default_config.LtaSynthesis.timeout in
   let verbose = ref 0 in
@@ -51,6 +51,9 @@ let () =
             prune := false;
             sim := false),
         " disable all reductions (Hegel(-All))" );
+      ( "-nogoal",
+        Arg.Clear gd,
+        " disable the goal-directed measure abstraction (not in the paper)" );
       ("-sim-cap", Arg.Set_int sim_cap, "<n> similarity candidates per new term, default 10");
       ("-timeout", Arg.Set_float timeout, "<s> timeout in seconds, default 180");
       ("-smt-timeout", Arg.Set_int Smt.timeout_ms, "<ms> timeout of one SMT query, default 3000");
@@ -116,6 +119,7 @@ let () =
       sim_cap = !sim_cap;
       timeout = !timeout;
       iterative_if = !iter_if;
+      goal_directed = !gd;
       verbose = !verbose;
     }
   in
@@ -157,6 +161,13 @@ let () =
                s.LtaSynthesis.st_time s.LtaSynthesis.st_removed (!Smt.n_queries - q0)
                (!Smt.time_spent -. t0) s.LtaSynthesis.st_states_created
                s.LtaSynthesis.st_states_live));
+      if !gd then
+        emit
+          (Printf.sprintf
+             "goal-directed: skipped goal checks %d, not built %d (size k) + %d (size k-1), \
+              similarity candidates skipped %d, SMT %d\n"
+             !LtaSynthesis.n_gd_goal !LtaSynthesis.n_gd_prune0 !LtaSynthesis.n_gd_prune1
+             !LtaSynthesis.n_gd_sim !Abstraction.n_queries);
       if !verbose > 0 then
         Printf.eprintf
           "  levels %d, transitions created %d / live %d, pruned %d, merged %d, scopes %d, \
